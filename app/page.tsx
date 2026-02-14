@@ -2,6 +2,49 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 
+// Web Speech API types (not in all TS libs)
+interface SpeechRecognitionEventMap {
+  result: SpeechRecognitionEvent;
+  end: Event;
+  start: Event;
+  error: Event;
+}
+interface SpeechRecognition extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  onstart: (() => void) | null;
+  start(): void;
+}
+interface SpeechRecognitionEvent extends Event {
+  resultIndex: number;
+  results: SpeechRecognitionResultList;
+}
+interface SpeechRecognitionResultList {
+  length: number;
+  item(index: number): SpeechRecognitionResult;
+  [index: number]: SpeechRecognitionResult;
+}
+interface SpeechRecognitionResult {
+  length: number;
+  item(index: number): SpeechRecognitionAlternative;
+  [index: number]: SpeechRecognitionAlternative;
+  isFinal: boolean;
+}
+interface SpeechRecognitionAlternative {
+  transcript: string;
+  confidence: number;
+}
+declare global {
+  interface Window {
+    SpeechRecognition?: new () => SpeechRecognition;
+    webkitSpeechRecognition?: new () => SpeechRecognition;
+  }
+}
+
 type TxType = "one-time" | "recurring";
 type Flow = "expense" | "income";
 
@@ -86,6 +129,32 @@ function sumIncomeExpense(items: Transaction[]) {
   return { income, expense, net: income - expense };
 }
 
+const iconClass = "w-4 h-4 shrink-0";
+
+function EditIcon() {
+  return (
+    <svg className={iconClass} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg className={iconClass} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+    </svg>
+  );
+}
+
+function MicIcon() {
+  return (
+    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+    </svg>
+  );
+}
+
 export default function Home() {
   // ---- Add form state ----
   const [date, setDate] = useState<string>(todayYYYYMMDD());
@@ -102,8 +171,15 @@ export default function Home() {
   const [selectedMonth, setSelectedMonth] = useState<string>(() => monthFromDate(todayYYYYMMDD())); // or ALL
   const [flowFilter, setFlowFilter] = useState<"all" | Flow>("all");
 
+  // ---- Quick add (natural language) ----
+  const [quickAddText, setQuickAddText] = useState("");
+  const [quickAddLoading, setQuickAddLoading] = useState(false);
+  const [quickAddError, setQuickAddError] = useState<string | null>(null);
+  const [isListening, setIsListening] = useState(false);
+
   // ---- Editing ----
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [editDate, setEditDate] = useState<string>("");
   const [editAmount, setEditAmount] = useState<string>("");
   const [editMerchant, setEditMerchant] = useState<string>("");
@@ -142,25 +218,31 @@ export default function Home() {
     });
   }, [transactions]);
 
-  // ---- Compute starting balance for a given month (based on all previous months) ----
+  // ---- Month filtering ----
+  // When "All months" is selected: show full timeline. When a specific month (YYYY-MM) is selected:
+  // - Totals (income, spending, net) reflect ONLY that month.
+  // - Starting balance is the net of all previous months (carryover).
+  const transactionsForSelectedMonth = useMemo(() => {
+    if (selectedMonth === ALL_MONTHS) return allSortedAsc;
+    return allSortedAsc.filter((t) => monthFromDate(t.date) === selectedMonth);
+  }, [allSortedAsc, selectedMonth]);
+
+  // ---- Starting balance for selected month (previous months' net; only used in single-month view) ----
   const startingBalanceForSelectedMonth = useMemo(() => {
     if (selectedMonth === ALL_MONTHS) return 0;
     const prev = allSortedAsc.filter((t) => monthFromDate(t.date) < selectedMonth);
     const { net } = sumIncomeExpense(prev);
-    return net; // starting from 0
+    return net;
   }, [allSortedAsc, selectedMonth]);
 
-  // ---- Filtered transactions for single-month view ----
+  // ---- Filtered transactions (month + flow filter); drives list and totals ----
   const filteredTransactions = useMemo(() => {
-    const base =
-      selectedMonth === ALL_MONTHS
-        ? allSortedAsc
-        : allSortedAsc.filter((t) => monthFromDate(t.date) === selectedMonth);
+    return transactionsForSelectedMonth.filter((t) =>
+      flowFilter === "all" ? true : t.flow === flowFilter
+    );
+  }, [transactionsForSelectedMonth, flowFilter]);
 
-    return base.filter((t) => (flowFilter === "all" ? true : t.flow === flowFilter));
-  }, [allSortedAsc, selectedMonth, flowFilter]);
-
-  // ---- Totals for current filter view ----
+  // ---- Totals: when single month selected = that month only; when All months = all data ----
   const totals = useMemo(() => sumIncomeExpense(filteredTransactions), [filteredTransactions]);
 
   // ---- Grouped view (for ALL months) ----
@@ -261,9 +343,77 @@ export default function Home() {
     cancelEdit();
   }
 
+  async function addTransactionFromText(text: string): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    setQuickAddError(null);
+    setQuickAddLoading(true);
+    try {
+      const res = await fetch("/api/parse-transaction", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setQuickAddError(data?.error ?? "Could not parse. Try again.");
+        return false;
+      }
+      const { date: parsedDate, amount: parsedAmount, merchant: parsedMerchant, flow: parsedFlow, comment: parsedComment } = data;
+      const newTx: Transaction = {
+        id: crypto.randomUUID(),
+        date: parsedDate,
+        amount: Number(parsedAmount),
+        merchant: String(parsedMerchant ?? "").trim(),
+        comment: String(parsedComment ?? "").trim(),
+        txType: "one-time",
+        flow: parsedFlow === "income" ? "income" : "expense",
+        createdAt: Date.now(),
+      };
+      setTransactions((prev) => [...prev, newTx]);
+      if (selectedMonth !== ALL_MONTHS) setSelectedMonth(monthFromDate(parsedDate));
+      setQuickAddText("");
+      return true;
+    } catch {
+      setQuickAddError("Something went wrong. Try again.");
+      return false;
+    } finally {
+      setQuickAddLoading(false);
+    }
+  }
+
+  async function handleQuickAdd(e: React.FormEvent) {
+    e.preventDefault();
+    await addTransactionFromText(quickAddText);
+  }
+
+  function handleMicClick() {
+    if (quickAddLoading || isListening) return;
+    const SpeechRecognitionAPI = typeof window !== "undefined" ? window.SpeechRecognition || window.webkitSpeechRecognition : undefined;
+    if (!SpeechRecognitionAPI) {
+      setQuickAddError("Voice input is not supported in this browser. Try Chrome.");
+      return;
+    }
+    setQuickAddError(null);
+    const recognition = new SpeechRecognitionAPI();
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.lang = "en-US";
+    recognition.onstart = () => setIsListening(true);
+    recognition.onend = () => setIsListening(false);
+    recognition.onerror = () => setIsListening(false);
+    recognition.onresult = (event: SpeechRecognitionEvent) => {
+      const result = event.results[event.results.length - 1];
+      const transcript = result?.[0]?.transcript ?? "";
+      if (transcript.trim()) addTransactionFromText(transcript);
+    };
+    recognition.start();
+  }
+
   function deleteTx(id: string) {
     setTransactions((prev) => prev.filter((t) => t.id !== id));
     if (editingId === id) cancelEdit();
+    setDeleteConfirmId(null);
   }
 
   // ---- Classes for net ----
@@ -271,6 +421,39 @@ export default function Home() {
 
   return (
     <main className="min-h-screen bg-gray-100 p-8">
+      {/* Delete confirmation modal */}
+      {deleteConfirmId && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-confirm-title"
+        >
+          <div className="bg-white rounded-xl shadow-lg p-5 max-w-sm w-full border border-gray-200">
+            <h2 id="delete-confirm-title" className="text-lg font-semibold text-gray-800 mb-3">
+              Are you sure you want to delete this?
+            </h2>
+            <p className="text-sm text-gray-600 mb-4">This transaction will be removed permanently.</p>
+            <div className="flex gap-3 justify-end">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmId(null)}
+                className="px-4 py-2 rounded-lg border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => deleteTx(deleteConfirmId)}
+                className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700"
+              >
+                Yes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="max-w-2xl mx-auto bg-white p-6 rounded-xl shadow-md">
         <h1 className="text-2xl font-bold mb-2">Spending Tracker</h1>
 
@@ -333,6 +516,49 @@ export default function Home() {
             </div>
           </div>
         )}
+
+        {/* Quick add (natural language) */}
+        <form onSubmit={handleQuickAdd} className="mb-6">
+          <label className="block text-sm text-gray-600 mb-1">Quick add with natural language</label>
+          <div className="flex gap-2 flex-wrap">
+            <input
+              type="text"
+              value={quickAddText}
+              onChange={(e) => {
+                setQuickAddText(e.target.value);
+                setQuickAddError(null);
+              }}
+              placeholder='e.g. Add $30 for dinner at Chipotle yesterday'
+              className="flex-1 min-w-[200px] border p-2 rounded"
+              disabled={quickAddLoading}
+            />
+            <button
+              type="submit"
+              disabled={quickAddLoading || !quickAddText.trim()}
+              className="px-4 py-2 rounded bg-black text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {quickAddLoading ? "Adding…" : "Add"}
+            </button>
+            <button
+              type="button"
+              onClick={handleMicClick}
+              disabled={quickAddLoading}
+              className={`p-2.5 rounded border shrink-0 ${isListening ? "bg-red-100 border-red-300 text-red-700" : "border-gray-300 bg-white hover:bg-gray-50 text-gray-700"} disabled:opacity-50 disabled:cursor-not-allowed`}
+              title={isListening ? "Listening…" : "Speak to add transaction"}
+              aria-label={isListening ? "Listening…" : "Speak to add transaction"}
+            >
+              <MicIcon />
+            </button>
+          </div>
+          {isListening && (
+            <p className="mt-2 text-sm text-gray-600">Listening… say your transaction (e.g. &quot;Spent 30 dollars at Chipotle yesterday&quot;).</p>
+          )}
+          {quickAddError && (
+            <p className="mt-2 text-sm text-red-600" role="alert">
+              {quickAddError}
+            </p>
+          )}
+        </form>
 
         {/* Add Transaction */}
         <form onSubmit={handleAdd} className="space-y-4">
@@ -464,42 +690,42 @@ export default function Home() {
                                 return (
                                   <div key={tx.id} className={`rounded-lg p-4 border ${cardClass}`}>
                                     {!isEditing ? (
-                                      <div className="flex items-start justify-between gap-3">
-                                        <div className="min-w-0">
-                                          <div className="font-medium truncate">{tx.merchant}</div>
-                                          <div className="text-sm text-gray-600">
-                                            {tx.date} • {tx.txType} •{" "}
-                                            <span className={amountClass}>{tx.flow}</span>
-                                          </div>
-                                          {tx.comment ? (
-                                            <div className="text-sm text-gray-700 mt-1">{tx.comment}</div>
-                                          ) : null}
-                                        </div>
-
-                                        <div className="text-right whitespace-nowrap">
-                                          <div className={`font-semibold ${amountClass}`}>
+                                      <>
+                                        <div className="flex items-center justify-between gap-3">
+                                          <span className="font-medium truncate min-w-0">{tx.merchant}</span>
+                                          <div className={`font-semibold ${amountClass} whitespace-nowrap shrink-0`}>
                                             {tx.flow === "income" ? "+" : "-"}
                                             {formatCurrency(tx.amount)}
                                           </div>
-
-                                          <div className="mt-2 flex gap-2 justify-end">
-                                            <button
-                                              type="button"
-                                              onClick={() => startEdit(tx)}
-                                              className="px-3 py-1 border rounded bg-white/60 hover:bg-white"
-                                            >
-                                              Edit
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => deleteTx(tx.id)}
-                                              className="px-3 py-1 border rounded bg-white/60 hover:bg-white"
-                                            >
-                                              Delete
-                                            </button>
-                                          </div>
                                         </div>
-                                      </div>
+                                        <div className="text-sm text-gray-600 mt-1">
+                                          {tx.date} • {tx.txType} •{" "}
+                                          <span className={amountClass}>{tx.flow}</span>
+                                        </div>
+                                        {tx.comment ? (
+                                          <div className="text-sm text-gray-700 mt-1">{tx.comment}</div>
+                                        ) : null}
+                                        <div className="flex gap-2 mt-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => startEdit(tx)}
+                                            className="p-1.5 rounded border border-gray-300 bg-white/80 hover:bg-white text-gray-600 hover:text-gray-900"
+                                            title="Edit"
+                                            aria-label="Edit"
+                                          >
+                                            <EditIcon />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setDeleteConfirmId(tx.id)}
+                                            className="p-1.5 rounded border border-gray-300 bg-white/80 hover:bg-white text-gray-600 hover:text-gray-900"
+                                            title="Delete"
+                                            aria-label="Delete"
+                                          >
+                                            <TrashIcon />
+                                          </button>
+                                        </div>
+                                      </>
                                     ) : (
                                       <>
                                         <div className="text-sm font-semibold mb-3">Editing</div>
@@ -621,40 +847,42 @@ export default function Home() {
                       return (
                         <div key={tx.id} className={`rounded-lg p-4 border ${cardClass}`}>
                           {!isEditing ? (
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="font-medium truncate">{tx.merchant}</div>
-                                <div className="text-sm text-gray-600">
-                                  {tx.date} • {tx.txType} •{" "}
-                                  <span className={amountClass}>{tx.flow}</span>
-                                </div>
-                                {tx.comment ? <div className="text-sm text-gray-700 mt-1">{tx.comment}</div> : null}
-                              </div>
-
-                              <div className="text-right whitespace-nowrap">
-                                <div className={`font-semibold ${amountClass}`}>
+                            <>
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="font-medium truncate min-w-0">{tx.merchant}</span>
+                                <div className={`font-semibold ${amountClass} whitespace-nowrap shrink-0`}>
                                   {tx.flow === "income" ? "+" : "-"}
                                   {formatCurrency(tx.amount)}
                                 </div>
-
-                                <div className="mt-2 flex gap-2 justify-end">
-                                  <button
-                                    type="button"
-                                    onClick={() => startEdit(tx)}
-                                    className="px-3 py-1 border rounded bg-white/60 hover:bg-white"
-                                  >
-                                    Edit
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => deleteTx(tx.id)}
-                                    className="px-3 py-1 border rounded bg-white/60 hover:bg-white"
-                                  >
-                                    Delete
-                                  </button>
-                                </div>
                               </div>
-                            </div>
+                              <div className="text-sm text-gray-600 mt-1">
+                                {tx.date} • {tx.txType} •{" "}
+                                <span className={amountClass}>{tx.flow}</span>
+                              </div>
+                              {tx.comment ? (
+                                <div className="text-sm text-gray-700 mt-1">{tx.comment}</div>
+                              ) : null}
+                              <div className="flex gap-2 mt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => startEdit(tx)}
+                                  className="p-1.5 rounded border border-gray-300 bg-white/80 hover:bg-white text-gray-600 hover:text-gray-900"
+                                  title="Edit"
+                                  aria-label="Edit"
+                                >
+                                  <EditIcon />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteConfirmId(tx.id)}
+                                  className="p-1.5 rounded border border-gray-300 bg-white/80 hover:bg-white text-gray-600 hover:text-gray-900"
+                                  title="Delete"
+                                  aria-label="Delete"
+                                >
+                                  <TrashIcon />
+                                </button>
+                              </div>
+                            </>
                           ) : (
                             <>
                               <div className="text-sm font-semibold mb-3">Editing</div>
